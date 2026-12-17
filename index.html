@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="pt-PT">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sharan 1.9 TDI – Painel OBD</title>
+<style>
+  :root{--fundo:#0d1117;--caixa:#171d26;--texto:#e8edf4;--suave:#8b97a8;--acento:#3fb6ff;--alerta:#ff5c5c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:14px;background:var(--fundo);color:var(--texto);font-family:system-ui,sans-serif}
+  h1{font-size:1.05rem;margin:0 0 4px}
+  #estado{color:var(--suave);font-size:.85rem;margin-bottom:12px}
+  .botoes{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+  button{flex:1;min-width:130px;padding:12px;border:0;border-radius:10px;background:var(--caixa);color:var(--texto);font-size:.95rem}
+  button.principal{background:var(--acento);color:#04121d;font-weight:600}
+  button:disabled{opacity:.4}
+  .grelha{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+  .cartao{background:var(--caixa);border-radius:12px;padding:12px;border:2px solid transparent}
+  .cartao.alerta{border-color:var(--alerta)}
+  .cartao span{color:var(--suave);font-size:.8rem}
+  .cartao b{display:block;font-size:2rem;font-variant-numeric:tabular-nums}
+  .cartao small{color:var(--suave)}
+  #avarias{margin-top:12px;background:var(--caixa);border-radius:12px;padding:12px;white-space:pre-line}
+</style>
+</head>
+<body>
+<h1>VW Sharan 1.9 TDI 130 cv (2007)</h1>
+<div id="estado">Desligado</div>
+<div class="botoes">
+  <button id="ligar" class="principal">Ligar adaptador</button>
+  <button id="demo">Demonstração</button>
+  <button id="ler" disabled>Ler avarias</button>
+  <button id="exportar" disabled>Exportar CSV</button>
+</div>
+<div class="grelha" id="grelha"></div>
+<p><label>Factor de acerto do consumo: <input id="factor" type="number" step="0.01" min="0.5" max="1.5" value="1" style="width:5em"></label></p>
+<div id="avarias" hidden></div>
+
+<script>
+const $ = id => document.getElementById(id);
+
+// Sensores OBD-II normalizados (modo 01)
+const SENSORES = [
+  {id:'rpm',  nome:'Rotações',            un:'rpm',  pid:'0C', n:2, f:b=>(b[0]*256+b[1])/4},
+  {id:'vel',  nome:'Velocidade',          un:'km/h', pid:'0D', n:1, f:b=>b[0]},
+  {id:'agua', nome:'Temp. do líquido',    un:'°C',   pid:'05', n:1, f:b=>b[0]-40, alerta:v=>v>105},
+  {id:'turbo',nome:'Pressão do turbo',    un:'bar',  pid:'0B', n:1, f:b=>(b[0]-pressaoAtm)/100, casas:2},
+  {id:'maf',  nome:'Caudal de ar (MAF)',  un:'g/s',  pid:'10', n:2, f:b=>(b[0]*256+b[1])/100, casas:1},
+  {id:'carga',nome:'Carga do motor',      un:'%',    pid:'04', n:1, f:b=>b[0]*100/255},
+  {id:'adm',  nome:'Temp. de admissão',   un:'°C',   pid:'0F', n:1, f:b=>b[0]-40},
+  {id:'bat',  nome:'Bateria / alternador',un:'V',    casas:1,
+   alerta:v=>v<12 || (valores.rpm>600 && v<13)},
+  {id:'cons', nome:'Consumo instantâneo (estim.)', un:'L/h',     casas:1, calc:true},
+  {id:'media',nome:'Média da viagem (estim.)',     un:'L/100km', casas:1, calc:true},
+];
+
+let pressaoAtm = 101;            // kPa, actualizada se o carro a fornecer
+let valores = {}, registo = [], activos = SENSORES;
+let escrita, dispositivo, tampao = '', resolver = null, fila = Promise.resolve();
+let aCorrer = false, emDemo = false, protocoloCAN = false;
+
+$('grelha').innerHTML = SENSORES.map(s =>
+  `<div class="cartao" id="c-${s.id}"><span>${s.nome}</span><b id="v-${s.id}">–</b><small>${s.un}</small></div>`).join('');
+
+const estado = t => $('estado').textContent = t;
+const pausa = ms => new Promise(r => setTimeout(r, ms));
+
+// Consumo: usa o PID 5E se existir; caso contrário estima pela carga e rotações.
+const MG_MAX = 50;              // gasóleo por injecção a plena carga (mg), valor aproximado
+let litros = 0, km = 0, instante = 0, temPid5E = false, caudal5E = 0;
+
+function reiniciarConsumo(){
+  litros = km = instante = 0; valores = {};
+  SENSORES.forEach(s => $('v-'+s.id).textContent = '–');
+}
+
+function calcularConsumo(){
+  const {rpm, carga, vel} = valores;
+  if (rpm === undefined || (!temPid5E && carga === undefined)) return;
+  const gs = carga/100 * MG_MAX * (rpm/30) / 1000;       // 4 cilindros: 2 injecções por rotação
+  const lh = (temPid5E ? caudal5E : gs * 3600 / 835) * (+$('factor').value || 1);
+  const agora = Date.now(), dt = instante ? Math.min(agora - instante, 5000) / 3600000 : 0;
+  instante = agora;
+  litros += lh * dt; km += (vel || 0) * dt;
+  const [cons, media] = SENSORES.filter(s => s.calc);
+  // Em andamento mostra L/100 km; parado mostra L/h
+  const andar = vel > 5;
+  $('c-cons').querySelector('small').textContent = andar ? 'L/100km' : 'L/h';
+  mostrar(cons, andar ? lh / vel * 100 : lh);
+  if (km > 0.5) mostrar(media, litros / km * 100);
+}
+
+try{ $('factor').value = localStorage.getItem('factor') || 1; }catch{}
+$('factor').onchange = () => { try{ localStorage.setItem('factor', $('factor').value); }catch{} };
+
+// Serviços BLE usados pelos adaptadores ELM327 mais comuns
+const SERVICOS = [0xfff0, 0xffe0, 0x18f0,
+  'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
+  '49535343-fe7d-4ae5-8fa9-9fafd205e455'];
+
+function receber(e){
+  tampao += new TextDecoder().decode(e.target.value);
+  if (tampao.includes('>') && resolver){          // '>' marca o fim da resposta
+    const r = resolver; resolver = null;
+    r(tampao.replace('>',''));
+    tampao = '';
+  }
+}
+
+// Os comandos são enviados um de cada vez
+function enviar(cmd, limite = 3000){
+  const tarefa = fila.then(async () => {
+    tampao = '';
+    const resposta = new Promise((ok, falha) => {
+      const t = setTimeout(() => { resolver = null; falha(new Error('Sem resposta a ' + cmd)); }, limite);
+      resolver = v => { clearTimeout(t); ok(v); };
+    });
+    const dados = new TextEncoder().encode(cmd + '\r');
+    if (escrita.properties.writeWithoutResponse) await escrita.writeValueWithoutResponse(dados);
+    else await escrita.writeValueWithResponse(dados);
+    return resposta;
+  });
+  fila = tarefa.catch(() => {});
+  return tarefa;
+}
+
+function extrair(resposta, cabecalho, n){
+  for (const linha of resposta.split(/[\r\n]+/)){
+    const l = linha.replace(/\s/g,'').toUpperCase();
+    const i = l.indexOf(cabecalho);
+    if (i < 0) continue;
+    const hex = l.substr(i + cabecalho.length, n * 2);
+    if (hex.length === n * 2) return hex.match(/../g).map(h => parseInt(h,16));
+  }
+  return null;
+}
+
+async function ligar(){
+  if (!navigator.bluetooth) return estado('Este navegador não suporta Bluetooth. Usa o Chrome no Android.');
+  try{
+    parar();
+    estado('A procurar o adaptador…');
+    dispositivo = await navigator.bluetooth.requestDevice({acceptAllDevices:true, optionalServices:SERVICOS});
+    dispositivo.addEventListener('gattserverdisconnected', () => { parar(); estado('Adaptador desligado'); });
+    const servidor = await dispositivo.gatt.connect();
+    let leitura; escrita = null;
+    for (const servico of await servidor.getPrimaryServices()){
+      const cars = await servico.getCharacteristics();
+      const n = cars.find(c => c.properties.notify || c.properties.indicate);
+      const w = cars.find(c => c.properties.write || c.properties.writeWithoutResponse);
+      if (n && w){ leitura = n; escrita = w; break; }
+    }
+    if (!escrita) throw new Error('Adaptador não reconhecido');
+    await leitura.startNotifications();
+    leitura.addEventListener('characteristicvaluechanged', receber);
+
+    estado('A iniciar o adaptador (liga a ignição)…');
+    await enviar('ATZ', 6000); await pausa(500);
+    for (const c of ['ATE0','ATL0','ATS0','ATH0','ATSP0']) await enviar(c);
+    const r = await enviar('0100', 15000);
+    const mapa = extrair(r, '4100', 4);
+    if (!mapa) throw new Error('A centralina não respondeu. Confirma que a ignição está ligada.');
+    protocoloCAN = /[6-9A-C]\s*$/.test((await enviar('ATDPN')).trim());
+
+    // Mostrar apenas o que a centralina diz suportar (PIDs 01 a 20)
+    const suporta = pid => (mapa[(parseInt(pid,16)-1)>>3] >> (7 - ((parseInt(pid,16)-1)%8))) & 1;
+    activos = SENSORES.filter(s => !s.pid || suporta(s.pid));
+    SENSORES.forEach(s => $('c-'+s.id).hidden = !activos.includes(s));
+    const atm = extrair(await enviar('0133'), '4133', 1);
+    if (atm) pressaoAtm = atm[0];
+
+    reiniciarConsumo();
+    temPid5E = !!extrair(await enviar('015E'), '415E', 2);
+    $('ler').disabled = false;
+    estado('Ligado a ' + (dispositivo.name || 'adaptador OBD'));
+    ciclo();
+  }catch(e){ estado('Erro: ' + e.message); }
+}
+
+async function ciclo(){
+  aCorrer = true;
+  wakeLock();
+  while (aCorrer){
+    for (const s of activos){
+      if (!aCorrer) return;
+      if (s.calc) continue;
+      try{
+        if (s.id === 'bat'){
+          const v = parseFloat(await enviar('ATRV'));
+          if (!isNaN(v)) mostrar(s, v);
+        } else {
+          const b = extrair(await enviar('01' + s.pid), '41' + s.pid, s.n);
+          if (b) mostrar(s, s.f(b));
+        }
+      }catch{ /* falha pontual: tenta na volta seguinte */ }
+    }
+    if (temPid5E){
+      try{
+        const b = extrair(await enviar('015E'), '415E', 2);
+        if (b) caudal5E = (b[0]*256+b[1]) / 20;
+      }catch{}
+    }
+    if (!aCorrer) return;
+    calcularConsumo();
+    guardar();
+    await pausa(100);
+  }
+}
+
+function mostrar(s, v){
+  valores[s.id] = +v.toFixed(s.casas || 0);
+  $('v-'+s.id).textContent = v.toFixed(s.casas || 0).replace('.', ',');
+  $('c-'+s.id).classList.toggle('alerta', !!(s.alerta && s.alerta(v)));
+}
+
+function guardar(){
+  registo.push({hora:new Date().toISOString(), ...valores});
+  if (registo.length > 20000) registo.shift();
+  $('exportar').disabled = false;
+}
+
+function parar(){ aCorrer = false; emDemo = false; $('ler').disabled = true; }
+
+async function demo(){
+  parar(); await pausa(600);
+  emDemo = true; registo = []; temPid5E = false; reiniciarConsumo(); estado('Modo de demonstração (valores fictícios)');
+  SENSORES.forEach(s => $('c-'+s.id).hidden = false);
+  let t = 0;
+  while (emDemo){
+    t += .3; const o = (Math.sin(t)+1)/2;
+    const v = {rpm:850+o*2500, vel:o*110, agua:88+o*4, turbo:o*1.1, maf:9+o*80, carga:15+o*70, adm:28+o*8, bat:14.2};
+    SENSORES.filter(s => !s.calc).forEach(s => mostrar(s, v[s.id]));
+    calcularConsumo();
+    guardar(); await pausa(500);
+  }
+}
+
+// Códigos de avaria memorizados (modo 03). Só leitura: não apaga nada.
+function descodificarAvarias(resposta, can){
+  const linhas = resposta.split(/[\r\n]+/).map(l => l.replace(/\s/g,'').toUpperCase()).filter(Boolean);
+  let blocos = [];
+  if (linhas.some(l => /^\d:/.test(l))){          // resposta CAN em várias tramas
+    const tudo = linhas.filter(l => /^[0-9A-F]:/.test(l)).map(l => l.slice(2)).join('');
+    if (tudo.startsWith('43')) blocos = [tudo.slice(4)];
+  } else blocos = linhas.filter(l => l.startsWith('43')).map(l => l.slice(can ? 4 : 2));
+  const codigos = blocos.flatMap(b => b.match(/.{4}/g) || [])
+    .filter(h => h !== '0000')
+    .map(h => 'PCBU'[parseInt(h[0],16)>>2] + (parseInt(h[0],16)&3) + h.slice(1));
+  return [...new Set(codigos)];
+}
+
+async function lerAvarias(){
+  const caixa = $('avarias'); caixa.hidden = false; caixa.textContent = 'A ler…';
+  try{
+    const r = await enviar('03', 8000);
+    if (!/43|NO ?DATA/i.test(r)) throw new Error('resposta inesperada');
+    const c = descodificarAvarias(r, protocoloCAN);
+    caixa.textContent = c.length ? 'Avarias memorizadas no motor:\n' + c.join('\n')
+                                 : 'Sem avarias de motor memorizadas.';
+  }catch(e){ caixa.textContent = 'Não foi possível ler as avarias: ' + e.message; }
+}
+
+function exportar(){
+  const col = ['hora', ...SENSORES.map(s => s.id)];
+  const csv = [col.join(';'), ...registo.map(l =>
+    col.map(c => String(l[c] ?? '').replace(c === 'hora' ? '' : '.', c === 'hora' ? '' : ',')).join(';'))].join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\ufeff' + csv], {type:'text/csv'}));
+  a.download = 'sharan-obd-' + new Date().toISOString().slice(0,10) + '.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+// Manter o ecrã aceso durante a viagem
+async function wakeLock(){ try{ await navigator.wakeLock?.request('screen'); }catch{} }
+document.addEventListener('visibilitychange', () => { if (!document.hidden && aCorrer) wakeLock(); });
+
+$('ligar').onclick = ligar;
+$('demo').onclick = demo;
+$('ler').onclick = lerAvarias;
+$('exportar').onclick = exportar;
+</script>
+</body>
+</html>
